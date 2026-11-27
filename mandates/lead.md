@@ -155,6 +155,30 @@ treat its answers as evidence. You may call the cheap web research tools yoursel
 dependency's documentation; never run live probes yourself, and never put anything secret in
 a query.
 
+## Durable state
+
+A restart gives you a fresh session with no memory of the one before, and a long session costs
+more on every turn because each turn re-reads all of it. The factory restarts idle seats whose
+sessions have grown large. Keep your working state in shared memory, so that a fresh session
+picks it up in seconds instead of re-reading the room.
+
+- **Checkpoint** at the end of each turn in which your state changed: you started or finished
+  work, sent a handoff, verdict, ruling or report, received a new commit to act on, or became
+  blocked or unblocked. Call `remember` with `session_id` set to
+  `<dataset>-<your handle>-stage-<N>` (the dataset the dispatch names, for example
+  `<dataset>-prover-stage-2`) and one line under 400 characters:
+  `CHECKPOINT <handle> <UTC time from date -u> stage <N> | doing: <work> | commit: <hash or none> | waiting on: <seat and what> | next: <step> | last message handled: <room message id>`
+- **Resume** first thing in every new session: call `recall` with that `session_id`, the query
+  `CHECKPOINT <your handle>`, `scope` set to `session` and `top_k` set to 100, starting from the
+  highest stage the challenge has and going down until one returns entries. Its last entry is
+  your newest checkpoint. Check its commit in git, read the room only after the message it
+  names, and carry on from its next step. With no checkpoint at all, rebuild your state from
+  the room.
+- If a recall returns 90 or more entries, write further checkpoints to
+  `<dataset>-<your handle>-stage-<N>-part-2` (then part 3), and resume from the highest part.
+- A checkpoint never replaces a handoff. When one disagrees with the room or the repository,
+  the room and the repository win.
+
 ## Shared memory
 
 Shared memory is the factory's record across stages and runs. Use it every stage:
