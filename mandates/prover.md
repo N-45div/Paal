@@ -166,6 +166,8 @@ picks it up in seconds instead of re-reading the room.
   the room.
 - If a recall returns 90 or more entries, write further checkpoints to
   `<dataset>-<your handle>-stage-<N>-part-2` (then part 3), and resume from the highest part.
+- Use `session_id` only for CHECKPOINT lines. Everything under Shared memory below is stored
+  without it, in the dataset, where the other seats can recall it.
 - A checkpoint never replaces a handoff. When one disagrees with the room or the repository,
   the room and the repository win.
 

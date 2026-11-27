@@ -66,13 +66,13 @@ def newest_checkpoint(dataset, h, stages=6):
     q = f"CHECKPOINT {h}"
     for n in range(stages, 0, -1):
         base = f"{dataset}-{h}-stage-{n}"
-        found = m.recall(base, q)
+        found = [e for e in m.recall(base, q) if e.startswith("CHECKPOINT")]
         if not found:
             continue
         best = (base, found)
         if len(found) >= 90:
             for p in range(2, 6):
-                more = m.recall(f"{base}-part-{p}", q)
+                more = [e for e in m.recall(f"{base}-part-{p}", q) if e.startswith("CHECKPOINT")]
                 if not more:
                     break
                 best = (f"{base}-part-{p}", more)
@@ -125,7 +125,7 @@ def stop(dataset, data):
                         turn.append((c.get("name", ""), json.dumps(c.get("input", {}))))
     sent = any(("jam_reply_to_message" in n or "jam_send" in n)
                or (n == "Bash" and re.search(r"\bjam\b.*\bsend\b", i)) for n, i in turn)
-    stored = any(n.endswith("remember") and "session_id" in i for n, i in turn)
+    stored = any(n.endswith("remember") and "session_id" in i and "CHECKPOINT" in i for n, i in turn)
     if sent and not stored:
         print(json.dumps({"decision": "block", "reason": (
             "Durable state: this turn sent a room message but stored no checkpoint. Before ending the "

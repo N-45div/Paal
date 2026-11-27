@@ -159,7 +159,8 @@ def main():
                 idle_s = (t_now - idle_since).total_seconds() if idle_since else 0
                 texts = [m for m in mine if m.get("message_type") == "text"]
                 ckpts = [m for m in mine if m.get("message_type") == "tool_call"
-                         and "remember" in str(m.get("content")) and "session_id" in str(m.get("content"))]
+                         and "remember" in str(m.get("content")) and "session_id" in str(m.get("content"))
+                         and "CHECKPOINT" in str(m.get("content"))]
                 last_text = texts[-1]["inserted_at"] if texts else ""
                 last_ckpt = ckpts[-1]["inserted_at"] if ckpts else ""
                 kids = busy(pid, procs)
