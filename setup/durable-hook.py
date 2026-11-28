@@ -1,17 +1,24 @@
 #!/usr/bin/env python3
 """Claude Code hooks that make a seat's checkpoints in Cognee session memory mechanical.
 
-    durable-hook.py start --dataset <name>   (SessionStart) put the seat's newest checkpoint in context
-    durable-hook.py stop  --dataset <name>   (Stop) a turn that sent a room message must store one
+    durable-hook.py start --dataset <name> [--stages 6]   (SessionStart) newest checkpoint into context
+    durable-hook.py stop  --dataset <name>                (Stop) a turn that sent a room message must store one
 
 The mandates' "Durable state" section asks each seat to store a CHECKPOINT line in Cognee
-session memory (session_id <dataset>-<handle>-stage-<N>) and to recall it first in a new
-session. Seats under load skip both, so these hooks do the parts a seat forgets:
+session memory and to resume from it in a new session. Seats under load skip both, so these
+hooks do the parts a seat forgets:
 
-- start: recalls the newest checkpoint (highest stage first) and adds it to the session's
-  context, so a fresh session resumes from it without having to look.
-- stop: if this turn sent a room message and stored no checkpoint, it blocks the end of the
-  turn once and asks for one. A second stop in the same turn is always allowed.
+- start: finds the seat's newest checkpoint (highest stage first) and adds it to the session's
+  context, with the exact session id to keep writing to.
+- stop: if this turn sent a room message and Cognee did not confirm a checkpoint, it blocks the
+  end of the turn once and asks for one. When the session written to is nearly full, it asks
+  the seat to move to the next part. A second stop in the same turn is always allowed.
+
+Checkpoint sessions: <dataset>-checkpoint-<handle>-stage-<N>, then -part-2, -part-3 ... once one
+holds FULL entries (recall returns at most 100, oldest first). Every write passes dataset_name
+<dataset>: Cognee binds a session to the dataset of its first write and rejects (400) a later
+write with another one. Sessions of the earlier scheme, <dataset>-<handle>-stage-<N>, are still
+read when a stage has nothing in the current scheme.
 
 The seat is identified from JAM_SESSION (seat-<handle>-r7 -> <handle>); outside a seat the
 hooks do nothing. Content comes only from what the seat itself stored. Any failure exits 0
@@ -22,6 +29,9 @@ import json, os, re, sys, urllib.request
 
 MCP = os.environ.get("COGNEE_MCP_URL", "http://localhost:8766/mcp")
 H = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
+FULL = 90
+MAXPART = 9
+LINE = "CHECKPOINT {h} stage <N> | doing: ... | commit: ... | waiting on: ... | next: ... | last message handled: <room message id>"
 
 
 def handle():
@@ -29,12 +39,17 @@ def handle():
     return m.group(1) if m else None
 
 
+def session(dataset, h, n, part=1, legacy=False):
+    base = f"{dataset}-{h}-stage-{n}" if legacy else f"{dataset}-checkpoint-{h}-stage-{n}"
+    return base if part == 1 else f"{base}-part-{part}"
+
+
 class Mcp:
     def __init__(self):
         self.sid = None
         self.post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2025-03-26", "capabilities": {},
-            "clientInfo": {"name": "durable-hook", "version": "1"}}})
+            "clientInfo": {"name": "durable-hook", "version": "2"}}})
         self.post({"jsonrpc": "2.0", "method": "notifications/initialized"})
 
     def post(self, msg):
@@ -54,6 +69,7 @@ class Mcp:
         return out
 
     def recall(self, session_id, query):
+        """All entries of a session, oldest first."""
         r = self.post({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
             "name": "recall", "arguments": {"query": query, "session_id": session_id,
                                             "scope": "session", "top_k": 100}}})
@@ -61,53 +77,74 @@ class Mcp:
         return [e.strip() for e in re.findall(r"\[session\]\s*(.+?)(?=\n\s*\n\[session\]|\Z)", text, re.S)]
 
 
-def newest_checkpoint(dataset, h, stages=6):
-    m = Mcp()
-    q = f"CHECKPOINT {h}"
+def highest_part(m, dataset, h, n, legacy):
+    """(session id, all its entries) of the newest non-empty part at stage n, or (None, [])."""
+    best = (None, [])
+    for p in range(1, MAXPART + 1):
+        s = session(dataset, h, n, p, legacy)
+        entries = m.recall(s, f"CHECKPOINT {h}")
+        if not entries:
+            break
+        best = (s, entries)
+        if len(entries) < FULL:
+            break
+    return best
+
+
+def next_part(s):
+    m = re.search(r"-part-(\d+)$", s)
+    return f"{s[:m.start()]}-part-{int(m.group(1)) + 1}" if m else f"{s}-part-2"
+
+
+def newest_checkpoint(m, dataset, h, stages):
+    """(session it came from, newest line, session to write to next) or (None, None, None)."""
     for n in range(stages, 0, -1):
-        base = f"{dataset}-{h}-stage-{n}"
-        found = [e for e in m.recall(base, q) if e.startswith("CHECKPOINT")]
-        if not found:
-            continue
-        best = (base, found)
-        if len(found) >= 90:
-            for p in range(2, 6):
-                more = [e for e in m.recall(f"{base}-part-{p}", q) if e.startswith("CHECKPOINT")]
-                if not more:
-                    break
-                best = (f"{base}-part-{p}", more)
-        return best[0], best[1][-1], n
+        s, entries = highest_part(m, dataset, h, n, legacy=False)
+        lines = [e for e in entries if e.startswith("CHECKPOINT")]
+        if lines:
+            return s, lines[-1], (next_part(s) if len(entries) >= FULL else s)
+        s, entries = highest_part(m, dataset, h, n, legacy=True)
+        lines = [e for e in entries if e.startswith("CHECKPOINT")]
+        if lines:
+            return s, lines[-1], session(dataset, h, n)
     return None, None, None
 
 
-def start(dataset):
+def how(dataset, h, target=None):
+    where = f"`session_id` `{target}`" if target else f"`session_id` `{dataset}-checkpoint-{h}-stage-<N>` (N = the stage you are on)"
+    return (f"Store each checkpoint with remember, `dataset_name` `{dataset}` and {where}, and one line "
+            f"under 400 characters with no times: `{LINE.format(h=h)}`. Always pass both. If the call "
+            "fails, never retry it without session_id and never raise it in the room; carry on with the work.")
+
+
+def start(dataset, stages):
     h = handle()
     if not h:
         return
     try:
-        sid, line, n = newest_checkpoint(dataset, h)
+        src, line, target = newest_checkpoint(Mcp(), dataset, h, stages)
     except Exception:
         return
     if line:
-        ctx = (f"Durable state: your newest checkpoint, from Cognee session memory `{sid}`:\n\n{line}\n\n"
+        ctx = (f"Durable state: your newest checkpoint, from Cognee session memory `{src}`:\n\n{line}\n\n"
                "Resume from it: check its commit in git and read the room only after the message it "
-               "names; the room and the repository win if they disagree. Keep checkpointing to "
-               f"`{dataset}-{h}-stage-<N>` (see Durable state in your instructions).")
+               "names; the room and the repository win if they disagree. " + how(dataset, h, target)
+               + f" For a later stage N, use `{dataset}-checkpoint-{h}-stage-<N>`.")
     else:
         ctx = (f"Durable state: no checkpoint is stored for {h} yet. Rebuild your state from the room, and "
-               f"store a CHECKPOINT to `{dataset}-{h}-stage-<N>` at the end of each turn that changes it "
-               "(see Durable state in your instructions).")
+               "store a checkpoint at the end of each turn that changes it. " + how(dataset, h))
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}}))
 
 
-def stop(dataset, data):
-    h = handle()
-    if not h or data.get("stop_hook_active"):
-        return
-    path = data.get("transcript_path")
-    if not path or not os.path.exists(path):
-        return
-    turn = []
+def result_text(content):
+    if isinstance(content, str):
+        return content
+    return " ".join(c.get("text", "") for c in content or [] if isinstance(c, dict))
+
+
+def turn_calls(path):
+    """[(tool name, input dict, result text or None)] of the turn the transcript ends in."""
+    turn, by_id = [], {}
     with open(path) as f:
         for line in f:
             try:
@@ -118,25 +155,67 @@ def stop(dataset, data):
             if r.get("type") == "user" and (isinstance(content, str) or (
                     isinstance(content, list) and any(c.get("type") == "text" for c in content)
                     and not any(c.get("type") == "tool_result" for c in content))):
-                turn = []  # an incoming message (a Band message arrives as text blocks) starts a new turn
+                turn, by_id = [], {}  # an incoming message (a Band message arrives as text blocks) starts a new turn
             elif r.get("type") == "assistant":
-                for c in (r.get("message") or {}).get("content") or []:
+                for c in content or []:
                     if c.get("type") == "tool_use":
-                        turn.append((c.get("name", ""), json.dumps(c.get("input", {}))))
-    sent = any(("jam_reply_to_message" in n or "jam_send" in n)
-               or (n == "Bash" and re.search(r"\bjam\b.*\bsend\b", i)) for n, i in turn)
-    stored = any(n.endswith("remember") and "session_id" in i and "CHECKPOINT" in i for n, i in turn)
-    if sent and not stored:
-        print(json.dumps({"decision": "block", "reason": (
-            "Durable state: this turn sent a room message but stored no checkpoint. Before ending the "
-            f"turn, call remember with session_id `{dataset}-{h}-stage-<N>` (N = the stage you are on) and "
-            f"one line: `CHECKPOINT {h} <UTC time> stage <N> | doing: ... | commit: ... | waiting on: ... "
-            "| next: ... | last message handled: <room message id>`. Then end the turn.")}))
+                        call = [c.get("name", ""), c.get("input") or {}, None]
+                        turn.append(call)
+                        by_id[c.get("id")] = call
+            elif r.get("type") == "user" and isinstance(content, list):
+                for c in content:
+                    if c.get("type") == "tool_result" and c.get("tool_use_id") in by_id:
+                        by_id[c["tool_use_id"]][2] = result_text(c.get("content"))
+    return turn
+
+
+def is_send(name, inp):
+    return ("jam_reply_to_message" in name or "jam_send" in name) or (
+        name == "Bash" and re.search(r"\bjam\b.*\bsend\b", str(inp.get("command", ""))))
+
+
+def stored(dataset, h, name, inp, res):
+    """True if this call is a checkpoint that Cognee confirmed, in the current scheme."""
+    return (name.endswith("remember") and str(inp.get("session_id", "")).startswith(f"{dataset}-checkpoint-{h}-stage-")
+            and str(inp.get("data", "")).startswith("CHECKPOINT")
+            and res is not None and "Stored" in res and "Error" not in res)
+
+
+def stop(dataset, data):
+    h = handle()
+    if not h or data.get("stop_hook_active"):
+        return
+    path = data.get("transcript_path")
+    if not path or not os.path.exists(path):
+        return
+    turn = turn_calls(path)
+    sent = any(is_send(n, i) for n, i, _ in turn)
+    ok = [i["session_id"] for n, i, r in turn if stored(dataset, h, n, i, r)]
+    failed = [r for n, i, r in turn if n.endswith("remember") and "CHECKPOINT" in str(i.get("data", ""))
+              and r is not None and ("Error" in r or "Stored" not in r)]
+    if sent and not ok:
+        why = ("this turn's checkpoint was not stored" if failed
+               else "this turn sent a room message but stored no checkpoint")
+        print(json.dumps({"decision": "block", "reason": f"Durable state: {why}. Before ending the turn: "
+                          + how(dataset, h) + " Then end the turn."}))
+        return
+    if ok:
+        s = ok[-1]
+        try:
+            n = len(Mcp().recall(s, f"CHECKPOINT {h}"))
+        except Exception:
+            return
+        if n >= FULL:
+            print(json.dumps({"decision": "block", "reason": (
+                f"Durable state: checkpoint session `{s}` is full ({n} entries). Store this turn's checkpoint "
+                f"again with session_id `{next_part(s)}` and `dataset_name` `{dataset}`, use that session for "
+                "every checkpoint from now on, then end the turn.")}))
 
 
 def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
-    dataset = sys.argv[sys.argv.index("--dataset") + 1] if "--dataset" in sys.argv else None
+    arg = lambda k, d=None: sys.argv[sys.argv.index(k) + 1] if k in sys.argv else d
+    dataset = arg("--dataset")
     if not dataset:
         return
     try:
@@ -145,7 +224,7 @@ def main():
         data = {}
     try:
         if mode == "start":
-            start(dataset)
+            start(dataset, int(arg("--stages", 6)))
         elif mode == "stop":
             stop(dataset, data)
     except Exception:

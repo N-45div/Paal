@@ -164,20 +164,24 @@ picks it up in seconds instead of re-reading the room.
 
 - **Checkpoint** at the end of each turn in which your state changed: you started or finished
   work, sent a handoff, verdict, ruling or report, received a new commit to act on, or became
-  blocked or unblocked. Call `remember` with `session_id` set to
-  `<dataset>-<your handle>-stage-<N>` (the dataset the dispatch names, for example
-  `<dataset>-prover-stage-2`) and one line under 400 characters:
-  `CHECKPOINT <handle> <UTC time from date -u> stage <N> | doing: <work> | commit: <hash or none> | waiting on: <seat and what> | next: <step> | last message handled: <room message id>`
-- **Resume** first thing in every new session: call `recall` with that `session_id`, the query
-  `CHECKPOINT <your handle>`, `scope` set to `session` and `top_k` set to 100, starting from the
-  highest stage the challenge has and going down until one returns entries. Its last entry is
-  your newest checkpoint. Check its commit in git, read the room only after the message it
-  names, and carry on from its next step. With no checkpoint at all, rebuild your state from
-  the room.
-- If a recall returns 90 or more entries, write further checkpoints to
-  `<dataset>-<your handle>-stage-<N>-part-2` (then part 3), and resume from the highest part.
+  blocked or unblocked. Call `remember` with `dataset_name` set to the dataset the dispatch names,
+  `session_id` set to `<dataset>-checkpoint-<your handle>-stage-<N>` (for example
+  `<dataset>-checkpoint-prover-stage-2`), and one line under 400 characters:
+  `CHECKPOINT <handle> stage <N> | doing: <work> | commit: <hash or none> | waiting on: <seat and what> | next: <step> | last message handled: <room message id>`
+  Pass both `dataset_name` and `session_id` every time. Leave times out: the order the entries
+  were stored in is their order.
+- **Resume** first thing in every new session. A new session normally opens with your newest
+  checkpoint and the session id to keep writing to. If it does not, call `recall` with that
+  `session_id`, the query `CHECKPOINT <your handle>`, `scope` set to `session` and `top_k` set to
+  100, from the highest stage the challenge has down until one returns entries; the last entry
+  is your newest. Check its commit in git, read the room only after the message it names, and
+  carry on from its next step. With no checkpoint at all, rebuild your state from the room.
+- When you are told a checkpoint session is full, write every later checkpoint to the
+  `-part-<n>` session named.
 - Use `session_id` only for CHECKPOINT lines. Everything under Shared memory below is stored
   without it, in the dataset, where the other seats can recall it.
+- If a checkpoint call fails, never retry it without `session_id`, and never raise it in the room:
+  checkpoints are the factory's plumbing, not part of the work. Carry on with the work.
 - A checkpoint never replaces a handoff. When one disagrees with the room or the repository,
   the room and the repository win.
 
