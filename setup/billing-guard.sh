@@ -11,7 +11,9 @@
 # own limit messages count: a Codex seat's provider rate limit (a short retry) must not trigger it.
 # START_PHASE=2 skips phase 1 when the seats already start on the subscription.
 # ON_LIMIT=wait stays on the subscription instead: on a limit it sleeps until the reset time the
-# message names, then restarts the seats so they pick their pending work back up. A reset more
+# message names, checks the clock and sends one tiny request (PROBE_MODEL, default
+# claude-haiku-5-5) until it goes through, then restarts the seats so they pick their pending
+# work back up. A reset more
 # than MAX_WAIT_H hours away (default 6, e.g. a weekly limit) still falls back to the API key.
 # ON_LIMIT=muse (experimental; NOT recommended: on Band seats in auto permission mode the
 # command classifier fails on Muse, so seats lose their tools and stall) keeps working instead of waiting: on a limit it points the seats at Meta's Muse
@@ -34,6 +36,19 @@ restart_when_idle() {  # never cut a seat off mid-turn: wait up to 30 minutes fo
   for s in "${SEATS[@]}"; do
     for _ in $(seq 1 15); do seat_idle "$s" && break; sleep 120; done
     band restart --as "$s" >/dev/null 2>&1 && log "restarted $s"
+  done
+}
+until_reset() {  # <epoch> -> return once the limit has really reset
+  # A long sleep can end minutes early under WSL (clock drift while the host sleeps), and a seat
+  # restarted before the reset spends its first turn on the limit error and then waits for a room
+  # message that never comes. So wait for the wall clock too, then for one tiny request to go through.
+  while [ "$(date +%s)" -lt $(( $1 + 120 )) ]; do sleep 30; done
+  local out
+  for _ in $(seq 1 24); do
+    out=$(cd /tmp && timeout 120 claude -p "Reply with the single word ok." --model "${PROBE_MODEL:-claude-haiku-5-5}" \
+          --output-format text < /dev/null 2>&1)
+    echo "$out" | grep -qiE "hit your .*limit|usage limit|out of extra usage" || return 0
+    log "limit still in force: $(echo "$out" | head -1)"; sleep 300
   done
 }
 use_muse() {  # subscription settings plus a base URL pointing at the local Muse proxy
@@ -68,7 +83,7 @@ while :; do
       fi
       if [ $((t - now)) -le $(( ${MAX_WAIT_H:-6} * 3600 )) ]; then
         log "limit seen (resets ${at:-unknown} UTC) -> waiting until $(date -u -d @$t +%FT%TZ)"
-        sleep $((t - now + 120)); restart_all; since2=$(date -u +%FT%TZ); continue
+        sleep $((t - now + 120)); until_reset "$t"; restart_all; since2=$(date -u +%FT%TZ); continue
       fi
     fi
     if [ -n "$hit" ]; then
