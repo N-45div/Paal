@@ -3,6 +3,8 @@
 
     durable-hook.py start --dataset <name> [--stages 6]   (SessionStart) newest checkpoint into context
     durable-hook.py stop  --dataset <name>                (Stop) a turn that sent a room message must store one
+    durable-hook.py rearm --dataset <name> [--stages 6] [--wait 45]   (SessionStart, asyncRewake) wake a
+                                                          restarted seat that has no message to answer
 
 The mandates' "Durable state" section asks each seat to store a CHECKPOINT line in Cognee
 session memory and to resume from it in a new session. Seats under load skip both, so these
@@ -12,7 +14,13 @@ hooks do the parts a seat forgets:
   context, with the exact session id to keep writing to.
 - stop: if this turn sent a room message and Cognee did not confirm a checkpoint, it blocks the
   end of the turn once and asks for one. When the session written to is nearly full, it asks
-  the seat to move to the next part. A second stop in the same turn is always allowed.
+  the seat to move to the next part. If the checkpoint says the seat waits on nothing but still has a
+  next step, and the turn armed no wake, it blocks once and asks the seat to do the step or arm a wake.
+  A second stop in the same turn is always allowed.
+- rearm: a seat's runtime starts a turn only for a room message it has not settled, so a seat that
+  settled everything and is then restarted stays idle for good. This hook runs in the background of a
+  new session. If no turn has started after --wait seconds, it exits 2 with the seat's own newest
+  checkpoint, and Claude Code starts a turn from it (asyncRewake). Nothing is sent to the room.
 
 Checkpoint sessions: <dataset>-checkpoint-<handle>-stage-<N>, then -part-2, -part-3 ... once one
 holds FULL entries (recall returns at most 100, oldest first). Every write passes dataset_name
@@ -25,7 +33,7 @@ hooks do nothing. Content comes only from what the seat itself stored. Any failu
 silently, so a hook can never stop a seat from working.
 Install: setup/durable-hooks.sh writes them into the project's .claude/settings.json.
 """
-import json, os, re, sys, urllib.request
+import json, os, re, sys, time, urllib.request
 
 MCP = os.environ.get("COGNEE_MCP_URL", "http://localhost:8766/mcp")
 H = {"content-type": "application/json", "accept": "application/json, text/event-stream"}
@@ -181,6 +189,49 @@ def stored(dataset, h, name, inp, res):
             and res is not None and "Stored" in res and "Error" not in res)
 
 
+def held(turn, dataset, h):
+    """The next step of this turn's last stored checkpoint, when it waits on nothing; else None."""
+    lines = [str(i.get("data", "")) for n, i, r in turn if stored(dataset, h, n, i, r)]
+    m = re.search(r"\|\s*waiting on:\s*(.*?)\s*\|\s*next:\s*(.*?)\s*(?:\||$)", lines[-1], re.S) if lines else None
+    # First clause, without notes in brackets: "none (r3 ruled, corpus reverted)" waits on nothing.
+    clause = lambda t: re.split(r"[;,]|\s[-–—]\s", re.sub(r"\([^)]*\)?", " ", t.lower()))[0].strip().rstrip(".").strip()
+    free = lambda t: clause(t) in ("", "none", "nothing", "no one", "nobody", "n/a", "idle", "-")
+    idle = lambda t: free(t) or re.match(r"(idle|await|wait|none|nothing)\b", clause(t)) is not None
+    return m.group(2) if m and free(m.group(1)) and not idle(m.group(2)) else None
+
+
+def armed(turn):
+    """True if this turn left something that starts a later turn by itself."""
+    return any(n in ("ScheduleWakeup", "CronCreate", "Monitor") or (n == "Bash" and i.get("run_in_background"))
+               for n, i, _ in turn)
+
+
+def rearm(dataset, stages, data, wait):
+    h = handle()
+    if not h or data.get("source", "startup") != "startup":
+        return
+    time.sleep(wait)
+    path = data.get("transcript_path") or ""
+    if os.path.exists(path):
+        with open(path) as f:
+            if any('"type":"user"' in line.replace(" ", "") for line in f):
+                return  # a room message already started a turn
+    try:
+        src, line, _ = newest_checkpoint(Mcp(), dataset, h, stages)
+    except Exception:
+        return
+    if not line:
+        return
+    sys.stderr.write(
+        "Idle re-arm (automatic; no one sent this and it is not a room message). This session started "
+        f"with no message to answer. Your newest checkpoint, from `{src}`:\n\n{line}\n\n"
+        "Check it against the repository and the room. If you hold unfinished work, do it now and send "
+        "the result in the room. If it waits on a job or a time, arm your own wake before the turn ends "
+        "(a background command that exits when the job is done, or ScheduleWakeup). If you hold nothing, "
+        "end the turn without sending anything.\n")
+    sys.exit(2)
+
+
 def stop(dataset, data):
     h = handle()
     if not h or data.get("stop_hook_active"):
@@ -198,6 +249,14 @@ def stop(dataset, data):
                else "this turn sent a room message but stored no checkpoint")
         print(json.dumps({"decision": "block", "reason": f"Durable state: {why}. Before ending the turn: "
                           + how(dataset, h) + " Then end the turn."}))
+        return
+    step = held(turn, dataset, h)
+    if step and not armed(turn):
+        print(json.dumps({"decision": "block", "reason": (
+            f"Durable state: your checkpoint says you wait on nothing and your next step is: {step}. "
+            "Nothing wakes you after this turn unless a seat mentions you. Do that step now, in this turn. "
+            "If it must wait for a job or a time, arm your own wake first (a background command that exits "
+            "when the job is done, or ScheduleWakeup), then end the turn.")}))
         return
     if ok:
         s = ok[-1]
@@ -227,6 +286,8 @@ def main():
             start(dataset, int(arg("--stages", 6)))
         elif mode == "stop":
             stop(dataset, data)
+        elif mode == "rearm":
+            rearm(dataset, int(arg("--stages", 6)), data, int(arg("--wait", 45)))
     except Exception:
         pass
 
